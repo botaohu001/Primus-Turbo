@@ -25,8 +25,10 @@ Two groups:
 that list is skipped, so an unlisted file never runs on the part it was written for.
 """
 
+import collections
 import inspect
 import itertools
+import math
 
 import pytest
 import torch
@@ -334,6 +336,85 @@ def test_variable_k_group_takes_a_narrow_band_under_skew(name):
                 n_blocks_n, n_blocks_k, G, stack["persist"], mc, stack["num_xcd"], skew or wide
             )
             assert min(reach) == min(G, rounds), (avg_m, G, min(reach), rounds)
+
+
+def _skew_lpt_slots(rows, P, tile_k=64):
+    """Same as the kwargs-keys file's. The expert in each walk slot under ``skew_lpt``, dealt as the launcher deals
+    them: experts by rows, descending
+    (ties by index), each to the class (slot % P) with the fewest k-tiles so far, then the fewest members, then the
+    lowest index, that is not full; member n of class q takes slot q + n * P."""
+    G = len(rows)
+    sums, members = [0] * P, [[] for _ in range(P)]
+    for g in sorted(range(G), key=lambda g: (-rows[g], g)):
+        open_ = [q for q in range(P) if len(members[q]) < G // P]
+        q = min(open_, key=lambda q: (sums[q], len(members[q]), q))
+        members[q].append(g)
+        sums[q] += -(-min(rows[g], 32767 * tile_k) // tile_k)
+    return [members[s % P][s // P] for s in range(G)]
+
+
+def _skew_lpt_routings(G):
+    """Skewed routings at 1024 rows per expert: lognormal (sigma 0.3 / 1.0 / 1.7), one hot expert, empty and short
+    experts, ties."""
+    gen = torch.Generator().manual_seed(1206)
+    out = []
+    for sigma in (0.3, 1.0, 1.7):
+        w = torch.exp(torch.randn(G, generator=gen, dtype=torch.float64) * sigma)
+        out.append([int(v) for v in (w / w.sum() * G * 1024).floor()])
+    out.append([G * 1024 - (G - 1) * 64] + [64] * (G - 1))
+    out.append([0, 0, 1, 255, 256, 257] + [(G * 1024 - 769) // (G - 6)] * (G - 6))
+    out.append([512 * (1 + g % 3) for g in range(G)])
+    return out
+
+
+def _check_skew_lpt(n_blocks_n, n_blocks_k, persist, mc, num_xcd, band, Gs):
+    """The walk under ``band`` keeps every cluster on one position per round, so the tiles past whole rounds of the
+    experts in slots s, s + P, ... land on the same clusters; the deal is a permutation the walk covers tile by tile
+    once, opens with the P heaviest experts, and leaves the clusters within one expert's k-tiles of each other."""
+    c_per, c_step, b = n_blocks_n * n_blocks_k // mc, persist // mc, band // mc
+    span = b * num_xcd
+    assert num_xcd > 1 and c_step % span == 0, (c_step, span)
+    P = c_step // math.gcd(c_step, c_per)
+    for G in Gs:
+        assert G % P == 0 and P <= 32 and G // P <= 32, (G, P)
+        c_total = G * c_per
+        walk = []
+        for c in range(c_step):
+            seq = []
+            for raw in range(c, c_total, c_step):
+                s, r = divmod(raw, span)
+                seq.append(divmod(s * span + (r % num_xcd) * b + r // num_xcd, c_per))
+            walk.append(seq)
+        for rows in _skew_lpt_routings(G):
+            slots = _skew_lpt_slots(rows, P)
+            assert sorted(slots) == list(range(G)), (G, rows)
+            assert slots[:P] == sorted(range(G), key=lambda g: (-rows[g], g))[:P], (G, rows)
+            taken = collections.Counter((slots[s], lc) for seq in walk for s, lc in seq)
+            assert len(taken) == c_total and set(taken.values()) == {1}, (G, rows)
+            k_tiles = [-(-r // 64) for r in rows]
+            loads = [sum(k_tiles[slots[s]] for s, _ in seq) for seq in walk]
+            assert max(loads) - min(loads) <= max(k_tiles), (G, rows, loads)
+
+
+def test_variable_k_group_deals_experts_longest_first_under_skew():
+    """Under the skew band a wgrad fc2 cluster's k-tiles are a constant minus the k-tiles of one class of expert
+    slots (the tiles it misses past whole rounds), so a class of light experts makes a slow cluster. The group sets
+    ``skew_lpt`` on wgrad fc2: under skewed routing the launcher deals the experts to the classes longest first, at
+    every tier and expert count the group serves."""
+    out_m, out_n = VK_SHAPES["wgrad_fc2"]
+    tile = gg._pick_variable_k_config(out_m, out_n, KEYED_AVG_M, True)
+    for avg_m in gg._DSV3_TUNED_AVG_M:
+        stack = _keyed_group("vk", out_m, out_n, avg_m)
+        assert stack["skew_lpt"] == 1, avg_m
+        _check_skew_lpt(
+            -(-out_m // tile[0]),
+            -(-out_n // tile[1]),
+            stack["persist"],
+            stack["mc_m"] * stack["mc_n"],
+            stack["num_xcd"],
+            stack["xcd_band_skew"] or stack["xcd_band"],
+            (8, 16, 32, 64),
+        )
 
 
 @pytest.mark.parametrize(

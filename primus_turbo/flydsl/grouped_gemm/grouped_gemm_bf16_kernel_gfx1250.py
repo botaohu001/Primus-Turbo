@@ -481,6 +481,7 @@ _STACK_OFF = {
     "num_xcd": 1,
     "xcd_band": 32,
     "xcd_band_skew": 0,
+    "skew_lpt": 0,
 }
 
 _STACK_NT = (
@@ -514,6 +515,7 @@ _STACK_VK = (
     "num_xcd",
     "xcd_band",
     "xcd_band_skew",
+    "skew_lpt",
 )
 
 # `cfg` is the tile the stack was measured on, and the lookup only fires on it: every precondition
@@ -593,6 +595,7 @@ _STACK_KEYS = {
             "num_xcd": 8,
             "xcd_band": 64,
             "xcd_band_skew": 32,
+            "skew_lpt": 1,
         },
     },
 }
@@ -784,6 +787,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. A member
     # of the `_STACK_KEYS` group: -1 = auto, 0 = off.
     xcd_band_skew: int = -1,
+    # Under skewed routing, deal the walk's expert slots longest first; see the launcher's `skew_lpt`. A member of the
+    # `_STACK_KEYS` group: -1 = auto, 0 = off.
+    skew_lpt: int = -1,
     # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
     # operands' dtype. The old ``out`` is added to the fp32 accumulators: an fp32 ``out`` with no rounding to the
     # operand dtype, a 16-bit one rounded once. Whole output tiles only
@@ -887,6 +893,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         num_xcd,
         xcd_band,
         xcd_band_skew,
+        skew_lpt,
     )
     # `lds_cosched` level 2 and the fourth ring slot are members of that group too, but the tile
     # and both gates below are computed from them, so they cannot wait for `_pick_stack`. Every
@@ -1003,6 +1010,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         num_xcd,
         xcd_band,
         xcd_band_skew,
+        skew_lpt,
     ) = ((_stack or _stack_off(_STACK_VK, _passed))[n] for n in _STACK_VK)
     # Off (or without its head_pipe placement) where the shape does not meet its preconditions.
     if tdm_deal and ((m_warp * n_warp) % 2 or tile_k % ((m_warp * n_warp) // 2) or tile_m != tile_n):
@@ -1040,7 +1048,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
 
     # Each trailing group goes in only when it or a later one is set, so a call without the later knobs keeps the
     # argument tuple (the compile key) it had without them.
-    _later = accum or xcd_band_skew
+    _later = accum or xcd_band_skew or skew_lpt
     # Positional, in `_launch_grouped_bf16_variable_k` order; a trailing comment names the
     # parameter wherever the expression does not.
     _vk_launch(
@@ -1095,8 +1103,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         + ((vk_seam,) if (vk_seam or vk_stagger or _later) else ())
         + ((vk_stagger,) if (vk_stagger or _later) else ())
         + ((accum,) if _later else ())
-        + ((accum_c16,) if (accum_c16 or xcd_band_skew) else ())
-        + ((xcd_band_skew,) if xcd_band_skew else ())
+        + ((accum_c16,) if (accum_c16 or xcd_band_skew or skew_lpt) else ())
+        + ((xcd_band_skew,) if (xcd_band_skew or skew_lpt) else ())
+        + ((skew_lpt,) if skew_lpt else ())
     )
     return out[:, :, :OUT_N] if out_ldc else out
 
